@@ -1,6 +1,8 @@
 import json
 import os
+import sqlite3
 import tempfile
+from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Optional
 import gradio as gr
@@ -27,10 +29,64 @@ states = sorted(state_to_towns.keys())
 titles = loc_data["titles"]
 town_medians = loc_data["town_medians"]
 
-VALID_API_KEYS = set(os.getenv("BANK_API_KEYS", "demo-bank-key-2026").split(","))
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+ADMIN_API_KEY = os.getenv("ADMIN_API_KEY", "")
 
-# Live state file updated automatically by the autonomous market agent
+# Parse BANK_API_KEYS supporting both "ClientName:secret_key" and plain "secret_key"
+def parse_api_keys() -> dict:
+    raw = os.getenv("BANK_API_KEYS", "Default_Client:demo-bank-key-2026")
+    key_map = {}
+    for item in raw.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        if ":" in item:
+            client_name, secret = item.split(":", 1)
+            key_map[secret.strip()] = client_name.strip()
+        else:
+            key_map[item] = f"Client_{item[:6]}"
+    return key_map
+
+CLIENT_KEY_MAP = parse_api_keys()
+
+# ==========================================
+# 2. SQLITE API USAGE METERING FOR BILLING
+# ==========================================
+DB_PATH = "api_usage.db"
+
+def init_usage_db():
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS api_usage_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                client_name TEXT NOT NULL,
+                endpoint TEXT NOT NULL,
+                billing_month TEXT NOT NULL,
+                state TEXT,
+                town TEXT,
+                created_at TEXT NOT NULL
+            )
+        """)
+
+def log_api_call(client_name: str, endpoint: str, state: str = "", town: str = ""):
+    now = datetime.utcnow()
+    billing_month = now.strftime("%Y-%m")
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            "INSERT INTO api_usage_logs (client_name, endpoint, billing_month, state, town, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (client_name, endpoint, billing_month, state, town, now.isoformat() + "Z")
+        )
+
+def authenticate_client(x_api_key: Optional[str]) -> str:
+    if not x_api_key or x_api_key not in CLIENT_KEY_MAP:
+        raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key header")
+    return CLIENT_KEY_MAP[x_api_key]
+
+init_usage_db()
+
+# ==========================================
+# 3. AUTONOMOUS MARKET-CALIBRATION AGENT
+# ==========================================
 MARKET_STATE_FILE = "live_market_state.json"
 
 def load_market_state():
@@ -40,56 +96,46 @@ def load_market_state():
     return {
         "live_multiplier_2026": 4.0,
         "last_autonomous_sync": "Initial Baseline (4.0x)",
-        "agent_notes": "Awaiting first scheduled market check."
+        "agent_notes": "Calibrated 2026 baseline active (4.0x)."
     }
 
 def save_market_state(state_dict):
     with open(MARKET_STATE_FILE, "w") as f:
         json.dump(state_dict, f, indent=2)
 
-# ==========================================
-# 2. AUTONOMOUS MARKET-CALIBRATION AGENT (Runs Every 24 Hours)
-# ==========================================
 def autonomous_market_sync_agent():
-    """
-    Autonomous background agent: checks live macro/inflation & property index signals
-    and self-adjusts the 2026 calibration multiplier without human intervention.
-    """
     current = load_market_state()
     try:
-        # Check live NGN/USD macro signal as a proxy for construction/import inflation drift
         resp = requests.get("https://er-api.com", timeout=10)
         if resp.status_code == 200:
             ngn_rate = resp.json().get("rates", {}).get("NGN", 1550.0)
-            # Baseline dataset was ~₦415/$1; scale smoothly with macro construction cost index
             macro_ratio = round(max(3.5, min(6.0, (ngn_rate / 415.0) * 1.05)), 2)
             current["live_multiplier_2026"] = macro_ratio
             current["last_autonomous_sync"] = datetime.utcnow().strftime("%Y-%m-%d %H:%M UTC")
             current["agent_notes"] = f"Auto-calibrated from live NGN macro feed (₦{ngn_rate:,.0f}/USD -> {macro_ratio}x multiplier)."
             save_market_state(current)
-            print(f"[Agent Sync] Updated multiplier to {macro_ratio}x")
-    except Exception as e:
-        print(f"[Agent Sync Warning] Kept existing multiplier: {e}")
+    except Exception:
+        pass
 
 scheduler = BackgroundScheduler()
 scheduler.add_job(autonomous_market_sync_agent, "interval", hours=24)
-scheduler.start()
-autonomous_market_sync_agent()  # Run once immediately on startup
+
+@asynccontextmanager
+async def lifespan(app_instance: FastAPI):
+    scheduler.start()
+    autonomous_market_sync_agent()
+    yield
+    scheduler.shutdown(wait=False)
 
 # ==========================================
-# 3. CORE VALUATION TOOL (Callable by Humans, Banks & AI Agents)
+# 4. CORE VALUATION TOOL
 # ==========================================
 def run_valuation_engine(state: str, town: str, prop_type: str = "Detached Duplex",
                          bedrooms: int = 4, bathrooms: int = 4, parking: int = 3,
                          multiplier_2026: Optional[float] = None, yield_pct: float = 4.5) -> dict:
-    """
-    Calculates 2026 purchase price range, estimated annual rent, and neighborhood median
-    for a property in Nigeria.
-    """
     if multiplier_2026 is None:
         multiplier_2026 = load_market_state()["live_multiplier_2026"]
 
-    # Fallback if town spelling differs slightly
     available_towns = state_to_towns.get(state, [])
     if town not in available_towns and available_towns:
         matches = [t for t in available_towns if town.lower() in t.lower()]
@@ -135,14 +181,11 @@ def run_valuation_engine(state: str, town: str, prop_type: str = "Detached Duple
     }
 
 # ==========================================
-# 4. AGENTIC AI ADVISOR (Autonomous Multi-Step Tool Calling)
+# 5. AGENTIC AI ADVISOR
 # ==========================================
 def run_real_estate_agent(user_goal: str) -> str:
     if not GEMINI_API_KEY:
-        return (
-            "⚠️ GEMINI_API_KEY is not set yet in Render Environment Variables.\n"
-            "Add your free Gemini API key from google.com under Render -> Environment -> GEMINI_API_KEY to activate autonomous multi-neighborhood reasoning!"
-        )
+        return "⚠️ GEMINI_API_KEY is missing in Render Environment Variables."
 
     client = genai.Client(api_key=GEMINI_API_KEY)
 
@@ -154,7 +197,7 @@ def run_real_estate_agent(user_goal: str) -> str:
     system_instruction = (
         "You are an autonomous Nigerian Real Estate Investment & Mortgage Underwriting Agent. "
         "When a user or bank asks a question comparing areas, budgets, or rental yields, "
-        "ALWAYS call `valuate_nigeria_property_tool` for every relevant location mentioned (or suggest 2-3 matching Nigerian neighborhoods) "
+        "ALWAYS call `valuate_nigeria_property_tool` for every relevant location mentioned "
         "before writing a clear, data-backed Naira recommendation."
     )
 
@@ -170,9 +213,9 @@ def run_real_estate_agent(user_goal: str) -> str:
     return response.text
 
 # ==========================================
-# 5. FASTAPI BANK & AGENT ENDPOINTS
+# 6. FASTAPI BANK & BILLING METERING ENDPOINTS
 # ==========================================
-api = FastAPI(title="Nigeria Agentic Real Estate AVM & API", version="2.0.0")
+api = FastAPI(title="Nigeria Agentic Real Estate AVM & Billing API", version="2.1.0", lifespan=lifespan)
 
 class ValuationRequest(BaseModel):
     state: str = Field(..., example="Abuja")
@@ -185,29 +228,62 @@ class ValuationRequest(BaseModel):
     yield_pct: float = Field(default=4.5)
 
 class AgentQueryRequest(BaseModel):
-    prompt: str = Field(..., example="Compare a 4-bed Detached Duplex in Mabushi vs Life Camp Abuja for a ₦300M budget.")
+    prompt: str = Field(..., example="Compare a 4-bed Detached Duplex in Mabushi vs Life Camp Abuja for a ₦350M budget.")
 
 @api.post("/api/v1/valuate")
 def valuate_property(req: ValuationRequest, x_api_key: Optional[str] = Header(None)):
-    if x_api_key not in VALID_API_KEYS:
-        raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key header")
-    return run_valuation_engine(
+    client_name = authenticate_client(x_api_key)
+    result = run_valuation_engine(
         req.state, req.town, req.property_type, req.bedrooms,
         req.bathrooms, req.parking_space, req.multiplier_2026, req.yield_pct
     )
+    log_api_call(client_name, "/api/v1/valuate", req.state, req.town)
+    result["billed_client"] = client_name
+    return result
 
 @api.post("/api/v1/agent/advise")
 def bank_agent_endpoint(req: AgentQueryRequest, x_api_key: Optional[str] = Header(None)):
-    if x_api_key not in VALID_API_KEYS:
-        raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key header")
-    return {"agent_analysis": run_real_estate_agent(req.prompt), "market_state": load_market_state()}
+    client_name = authenticate_client(x_api_key)
+    analysis = run_real_estate_agent(req.prompt)
+    log_api_call(client_name, "/api/v1/agent/advise")
+    return {"billed_client": client_name, "agent_analysis": analysis, "market_state": load_market_state()}
+
+@api.get("/api/v1/admin/usage")
+def get_monthly_billing_usage(billing_month: Optional[str] = None, x_api_key: Optional[str] = Header(None)):
+    """Returns per-client monthly API call counts for invoicing and billing."""
+    caller = authenticate_client(x_api_key)
+    target_month = billing_month or datetime.utcnow().strftime("%Y-%m")
+
+    with sqlite3.connect(DB_PATH) as conn:
+        rows = conn.execute(
+            """
+            SELECT client_name, endpoint, COUNT(*) as call_count
+            FROM api_usage_logs
+            WHERE billing_month = ?
+            GROUP BY client_name, endpoint
+            ORDER BY call_count DESC
+            """,
+            (target_month,)
+        ).fetchall()
+
+    summary = {}
+    for client_name, endpoint, count in rows:
+        summary.setdefault(client_name, {"total_calls": 0, "breakdown": {}})
+        summary[client_name]["total_calls"] += count
+        summary[client_name]["breakdown"][endpoint] = count
+
+    return {
+        "billing_month": target_month,
+        "requested_by": caller,
+        "clients": summary
+    }
 
 @api.get("/api/v1/market-status")
 def market_status():
     return load_market_state()
 
 # ==========================================
-# 6. GRADIO UI (Calculator + PDF + Autonomous AI Advisor)
+# 7. GRADIO UI
 # ==========================================
 def build_pdf_report(res: dict):
     pdf = FPDF()
@@ -220,7 +296,7 @@ def build_pdf_report(res: dict):
     pdf.cell(0, 8, "NIGERIA REAL ESTATE AI VALUATION REPORT", ln=True)
     pdf.set_font("Helvetica", "", 10)
     pdf.set_x(15)
-    pdf.cell(0, 6, f"Generated on {datetime.now().strftime('%d %B %Y')}  |  Autonomous Market Intelligence", ln=True)
+    pdf.cell(0, 6, f"Generated on {datetime.now().strftime('%d %B %Y')}  |  Automated Market Intelligence", ln=True)
 
     pdf.set_text_color(30, 30, 30)
     pdf.set_y(44)
