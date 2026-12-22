@@ -1,3 +1,5 @@
+import csv
+import io
 import json
 import os
 import sqlite3
@@ -11,6 +13,7 @@ import joblib
 import requests
 from fpdf import FPDF
 from fastapi import FastAPI, Header, HTTPException
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from apscheduler.schedulers.background import BackgroundScheduler
 from google import genai
@@ -30,9 +33,7 @@ titles = loc_data["titles"]
 town_medians = loc_data["town_medians"]
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
-ADMIN_API_KEY = os.getenv("ADMIN_API_KEY", "")
 
-# Parse BANK_API_KEYS supporting both "ClientName:secret_key" and plain "secret_key"
 def parse_api_keys() -> dict:
     raw = os.getenv("BANK_API_KEYS", "Default_Client:demo-bank-key-2026")
     key_map = {}
@@ -96,7 +97,7 @@ def load_market_state():
     return {
         "live_multiplier_2026": 4.0,
         "last_autonomous_sync": "Initial Baseline (4.0x)",
-        "agent_notes": "Calibrated 2026 baseline active (4.0x)."
+        "agent_notes": "Houser calibrated 2026 baseline active (4.0x)."
     }
 
 def save_market_state(state_dict):
@@ -164,6 +165,7 @@ def run_valuation_engine(state: str, town: str, prop_type: str = "Detached Duple
     area_median_2026 = area_hist_median * multiplier_2026
 
     return {
+        "platform": "Houser",
         "state": state,
         "town": town,
         "property_type": prop_type,
@@ -181,7 +183,7 @@ def run_valuation_engine(state: str, town: str, prop_type: str = "Detached Duple
     }
 
 # ==========================================
-# 5. AGENTIC AI ADVISOR
+# 5. HOUSER AGENTIC AI ADVISOR
 # ==========================================
 def run_real_estate_agent(user_goal: str) -> str:
     if not GEMINI_API_KEY:
@@ -190,12 +192,12 @@ def run_real_estate_agent(user_goal: str) -> str:
     client = genai.Client(api_key=GEMINI_API_KEY)
 
     def valuate_nigeria_property_tool(state: str, town: str, property_type: str, bedrooms: int) -> str:
-        """Tool that queries the trained Nigerian ML valuation model for a specific state, town, property type, and bedroom count."""
+        """Tool that queries Houser's trained Nigerian ML valuation model for a specific state, town, property type, and bedroom count."""
         res = run_valuation_engine(state=state, town=town, prop_type=property_type, bedrooms=bedrooms)
         return json.dumps(res)
 
     system_instruction = (
-        "You are an autonomous Nigerian Real Estate Investment & Mortgage Underwriting Agent. "
+        "You are Houser AI, an autonomous Nigerian Real Estate Investment & Mortgage Underwriting Agent. "
         "When a user or bank asks a question comparing areas, budgets, or rental yields, "
         "ALWAYS call `valuate_nigeria_property_tool` for every relevant location mentioned "
         "before writing a clear, data-backed Naira recommendation."
@@ -213,9 +215,14 @@ def run_real_estate_agent(user_goal: str) -> str:
     return response.text
 
 # ==========================================
-# 6. FASTAPI BANK & BILLING METERING ENDPOINTS
+# 6. HOUSER FASTAPI BANK & CSV BILLING ENDPOINTS
 # ==========================================
-api = FastAPI(title="Nigeria Agentic Real Estate AVM & Billing API", version="2.1.0", lifespan=lifespan)
+api = FastAPI(
+    title="Houser — Nigerian Real Estate AI & Bank Valuation API",
+    description="Automated Property Valuation Model (AVM), Agentic Underwriting Advisor, and Monthly Billing Metering API.",
+    version="2.2.0",
+    lifespan=lifespan
+)
 
 class ValuationRequest(BaseModel):
     state: str = Field(..., example="Abuja")
@@ -246,11 +253,11 @@ def bank_agent_endpoint(req: AgentQueryRequest, x_api_key: Optional[str] = Heade
     client_name = authenticate_client(x_api_key)
     analysis = run_real_estate_agent(req.prompt)
     log_api_call(client_name, "/api/v1/agent/advise")
-    return {"billed_client": client_name, "agent_analysis": analysis, "market_state": load_market_state()}
+    return {"platform": "Houser", "billed_client": client_name, "agent_analysis": analysis, "market_state": load_market_state()}
 
 @api.get("/api/v1/admin/usage")
 def get_monthly_billing_usage(billing_month: Optional[str] = None, x_api_key: Optional[str] = Header(None)):
-    """Returns per-client monthly API call counts for invoicing and billing."""
+    """Returns JSON summary of per-client monthly API calls for billing."""
     caller = authenticate_client(x_api_key)
     target_month = billing_month or datetime.utcnow().strftime("%Y-%m")
 
@@ -273,17 +280,62 @@ def get_monthly_billing_usage(billing_month: Optional[str] = None, x_api_key: Op
         summary[client_name]["breakdown"][endpoint] = count
 
     return {
+        "platform": "Houser",
         "billing_month": target_month,
         "requested_by": caller,
         "clients": summary
     }
+
+@api.get("/api/v1/admin/usage/csv")
+def export_monthly_billing_csv(
+    billing_month: Optional[str] = None,
+    price_per_call_ngn: float = 250.0,
+    x_api_key: Optional[str] = Header(None)
+):
+    """One-click downloadable CSV invoice spreadsheet for Excel/accounting."""
+    authenticate_client(x_api_key)
+    target_month = billing_month or datetime.utcnow().strftime("%Y-%m")
+
+    with sqlite3.connect(DB_PATH) as conn:
+        rows = conn.execute(
+            """
+            SELECT client_name, endpoint, COUNT(*) as call_count
+            FROM api_usage_logs
+            WHERE billing_month = ?
+            GROUP BY client_name, endpoint
+            ORDER BY client_name ASC, call_count DESC
+            """,
+            (target_month,)
+        ).fetchall()
+
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow([
+        "Platform", "Billing Month", "Client Name", "API Endpoint",
+        "Total Calls", "Unit Rate (NGN)", "Total Amount Due (NGN)"
+    ])
+
+    for client_name, endpoint, count in rows:
+        amount_due = round(count * price_per_call_ngn, 2)
+        writer.writerow([
+            "Houser", target_month, client_name, endpoint,
+            count, f"{price_per_call_ngn:.2f}", f"{amount_due:.2f}"
+        ])
+
+    output.seek(0)
+    filename = f"Houser_Invoice_{target_month}.csv"
+    return StreamingResponse(
+        iter([output.getvalue()]),
+        media_type="text/csv",
+        headers={"Content-Disposition": f"attachment; filename={filename}"}
+    )
 
 @api.get("/api/v1/market-status")
 def market_status():
     return load_market_state()
 
 # ==========================================
-# 7. GRADIO UI
+# 7. HOUSER GRADIO WEB INTERFACE
 # ==========================================
 def build_pdf_report(res: dict):
     pdf = FPDF()
@@ -293,10 +345,10 @@ def build_pdf_report(res: dict):
     pdf.set_text_color(255, 255, 255)
     pdf.set_font("Helvetica", "B", 18)
     pdf.set_xy(15, 10)
-    pdf.cell(0, 8, "NIGERIA REAL ESTATE AI VALUATION REPORT", ln=True)
+    pdf.cell(0, 8, "HOUSER — NIGERIA PROPERTY VALUATION REPORT", ln=True)
     pdf.set_font("Helvetica", "", 10)
     pdf.set_x(15)
-    pdf.cell(0, 6, f"Generated on {datetime.now().strftime('%d %B %Y')}  |  Automated Market Intelligence", ln=True)
+    pdf.cell(0, 6, f"Generated on {datetime.now().strftime('%d %B %Y')}  |  Houser Automated Market Intelligence", ln=True)
 
     pdf.set_text_color(30, 30, 30)
     pdf.set_y(44)
@@ -307,7 +359,7 @@ def build_pdf_report(res: dict):
     pdf.cell(0, 8, f"Estimated Annual Rent: NGN {res['estimated_annual_rent']:,.0f} / year ({res['assumed_rental_yield_pct']}% yield)", ln=True)
     pdf.cell(0, 8, f"Neighborhood 2026 Median: NGN {res['neighborhood_2026_median']:,.0f}", ln=True)
 
-    tmp_path = os.path.join(tempfile.gettempdir(), f"{res['town'].replace(' ', '_')}_Valuation_Report.pdf")
+    tmp_path = os.path.join(tempfile.gettempdir(), f"Houser_{res['town'].replace(' ', '_')}_Valuation.pdf")
     pdf.output(tmp_path)
     return tmp_path
 
@@ -326,9 +378,9 @@ def web_ui_handler(state, town, prop_type, bedrooms, bathrooms, parking, multipl
 
 live_state = load_market_state()
 
-with gr.Blocks(title="🇳🇬 Nigeria Agentic Real Estate AI") as demo:
-    gr.Markdown("# 🇳🇬 Nigeria Agentic Real Estate AI Estimator & Advisor")
-    gr.Markdown(f"**🤖 Autonomous Market Agent Status:** `{live_state['agent_notes']}` *(Last synced: {live_state['last_autonomous_sync']})*")
+with gr.Blocks(title="🏠 Houser | Nigeria Real Estate AI") as demo:
+    gr.Markdown("# 🏠 Houser — Nigeria Real Estate AI Estimator & Advisor")
+    gr.Markdown(f"**🤖 Houser Market Agent Status:** `{live_state['agent_notes']}` *(Last synced: {live_state['last_autonomous_sync']})*")
 
     with gr.Tab("📊 Valuation Calculator & PDF"):
         with gr.Row():
@@ -343,11 +395,11 @@ with gr.Blocks(title="🇳🇬 Nigeria Agentic Real Estate AI") as demo:
             mult_sl = gr.Slider(1.0, 6.0, value=live_state["live_multiplier_2026"], step=0.1, label="Auto-Calibrated 2026 Multiplier")
             yield_sl = gr.Slider(2.0, 8.0, value=4.5, step=0.5, label="Annual Rental Yield (%)")
 
-        btn = gr.Button("Calculate & Generate PDF Report", variant="primary")
+        btn = gr.Button("Calculate & Generate Houser PDF Report", variant="primary")
         with gr.Row():
             out_2026 = gr.Textbox(label="💰 Estimated 2026 Purchase Range (±10%)")
             out_rent = gr.Textbox(label="🔑 Estimated Annual Rent")
-        pdf_download = gr.File(label="📄 Download Official PDF Valuation Report")
+        pdf_download = gr.File(label="📄 Download Official Houser PDF Valuation Report")
 
         state_dd.change(fn=update_towns, inputs=state_dd, outputs=town_dd)
         btn.click(
@@ -356,15 +408,15 @@ with gr.Blocks(title="🇳🇬 Nigeria Agentic Real Estate AI") as demo:
             outputs=[out_2026, out_rent, pdf_download]
         )
 
-    with gr.Tab("🤖 Autonomous AI Property Advisor"):
-        gr.Markdown("Ask complex investment or underwriting questions. The AI agent will **automatically query multiple neighborhoods** in your ML model and synthesize a recommendation.")
+    with gr.Tab("🤖 Houser Autonomous Property Advisor"):
+        gr.Markdown("Ask complex investment or underwriting questions. **Houser AI** will automatically query multiple neighborhoods and synthesize a data-backed recommendation.")
         agent_input = gr.Textbox(
             lines=3,
             placeholder="e.g., Compare a 4-bedroom Detached Duplex in Mabushi vs Wuye vs Life Camp Abuja, and tell me which gives better rental income for a ₦350M budget.",
-            label="Ask the Autonomous Real Estate Agent"
+            label="Ask Houser AI"
         )
-        agent_btn = gr.Button("Run Autonomous Agent Analysis", variant="primary")
-        agent_output = gr.Markdown(label="Agent Investment & Valuation Memo")
+        agent_btn = gr.Button("Run Houser AI Analysis", variant="primary")
+        agent_output = gr.Markdown(label="Houser Investment & Valuation Memo")
         agent_btn.click(fn=run_real_estate_agent, inputs=agent_input, outputs=agent_output)
 
 app = gr.mount_gradio_app(api, demo, path="/")
