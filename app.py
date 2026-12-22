@@ -345,7 +345,7 @@ def build_pdf_report(res: dict):
     pdf.set_text_color(255, 255, 255)
     pdf.set_font("Helvetica", "B", 18)
     pdf.set_xy(15, 10)
-    pdf.cell(0, 8, "HOUSER — NIGERIA PROPERTY VALUATION REPORT", ln=True)
+    pdf.cell(0, 8, "HOUSER - NIGERIA PROPERTY VALUATION REPORT", ln=True)
     pdf.set_font("Helvetica", "", 10)
     pdf.set_x(15)
     pdf.cell(0, 6, f"Generated on {datetime.now().strftime('%d %B %Y')}  |  Houser Automated Market Intelligence", ln=True)
