@@ -405,7 +405,7 @@ with gr.Blocks(title="🏠 Houser | Nigeria Real Estate AI") as demo:
          f"---\n"
          f"### 🔎 Need Verified Properties, Physical Inspection, or Bank API Keys?\n"
          f"Connect directly with **Houser Advisory** for vetted listings and C-of-O verification: "
-         f"**[💬 Chat With Houser on WhatsApp](https://wa.me/{whatsapp_num}?text=Hello%20Houser%2C%20I%20just%20checked%20a%20property%20valuation%20and%20would%20like%20assistance.)**"
+         f"**[💬 Chat With Houser on WhatsApp](https://wa.me{whatsapp_num}?text=Hello%20Houser%2C%20I%20just%20checked%20a%20property%20valuation%20and%20would%20like%20assistance.)**"
      )
 
 
