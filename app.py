@@ -399,7 +399,15 @@ with gr.Blocks(title="🏠 Houser | Nigeria Real Estate AI") as demo:
         with gr.Row():
             out_2026 = gr.Textbox(label="💰 Estimated 2026 Purchase Range (±10%)")
             out_rent = gr.Textbox(label="🔑 Estimated Annual Rent")
-        pdf_download = gr.File(label="📄 Download Official Houser PDF Valuation Report")
+        pdf_download = gr.File(label="📄 Download Official Houser PDF Valuation Report")     
+        whatsapp_num = os.getenv("WHATSAPP_NUMBER", "2348000000000").replace("+", "").replace(" ", "")
+     gr.Markdown(
+         f"---\n"
+         f"### 🔎 Need Verified Properties, Physical Inspection, or Bank API Keys?\n"
+         f"Connect directly with **Houser Advisory** for vetted listings and C-of-O verification: "
+         f"**[💬 Chat With Houser on WhatsApp](https://wa.me/{whatsapp_num}?text=Hello%20Houser%2C%20I%20just%20checked%20a%20property%20valuation%20and%20would%20like%20assistance.)**"
+     )
+
 
         state_dd.change(fn=update_towns, inputs=state_dd, outputs=town_dd)
         btn.click(
